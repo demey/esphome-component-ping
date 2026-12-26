@@ -229,4 +229,182 @@ esp_err_t esp_ping_new_session(const esp_ping_config_t *config, const esp_ping_c
     PING_CHECK(hdl_out, "ping handle can't be null", err, ESP_ERR_INVALID_ARG);
 
     ep = mem_calloc(1, sizeof(esp_ping_t));
-    PING_CHECK(ep, "no memory for esp_ping object", err, ESP_ERR_NO
+    PING_CHECK(ep, "no memory for esp_ping object", err, ESP_ERR_NO_MEM);
+    ep->sock = -1;
+    ep->flags |= PING_FLAGS_INIT;
+
+    uint32_t stack_size = config->task_stack_size >= 3072 ? config->task_stack_size : 4096;
+    BaseType_t xReturned = xTaskCreate(esp_ping_thread, "ping", stack_size, ep,
+                                       config->task_prio, &ep->ping_task_hdl);
+    PING_CHECK(xReturned == pdTRUE, "create ping task failed", err, ESP_ERR_NO_MEM);
+
+    if (cbs) {
+        ep->cb_args = cbs->cb_args;
+        ep->on_ping_end = cbs->on_ping_end;
+        ep->on_ping_timeout = cbs->on_ping_timeout;
+        ep->on_ping_success = cbs->on_ping_success;
+    }
+
+    ep->recv_addr = config->target_addr;
+    ep->count = config->count;
+    ep->interval_ms = config->interval_ms;
+    ep->icmp_pkt_size = sizeof(struct icmp_echo_hdr) + config->data_size;
+    ep->packet_hdr = mem_calloc(1, ep->icmp_pkt_size);
+    PING_CHECK(ep->packet_hdr, "no memory for echo packet", err, ESP_ERR_NO_MEM);
+
+    ep->packet_hdr->code = 0;
+    ep->packet_hdr->id = ((uint32_t)ep->ping_task_hdl) & 0xFFFF;
+    char *d = (char *)(ep->packet_hdr) + sizeof(struct icmp_echo_hdr);
+    for (uint32_t i = 0; i < config->data_size; i++) {
+        d[i] = 'A' + (i % 26);
+    }
+
+    if (IP_IS_V4(&config->target_addr)
+#if CONFIG_LWIP_IPV6
+        || ip6_addr_isipv4mappedipv6(ip_2_ip6(&config->target_addr))
+#endif
+    ) {
+        ep->sock = socket(AF_INET, SOCK_RAW, IP_PROTO_ICMP);
+    }
+#if CONFIG_LWIP_IPV6
+    else {
+        ep->sock = socket(AF_INET6, SOCK_RAW, IP6_NEXTH_ICMP6);
+    }
+#endif
+    PING_CHECK(ep->sock >= 0, "create socket failed: %d", err, ESP_FAIL, ep->sock);
+
+    struct timeval timeout;
+    timeout.tv_sec = config->timeout_ms / 1000;
+    timeout.tv_usec = (config->timeout_ms % 1000) * 1000;
+    if (setsockopt(ep->sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0) {
+        ESP_LOGW(TAG, "setsockopt SO_RCVTIMEO failed: errno=%d", errno);
+    }
+
+    if (setsockopt(ep->sock, IPPROTO_IP, IP_TOS, &config->tos, sizeof(config->tos)) != 0) {
+        ESP_LOGW(TAG, "setsockopt IP_TOS failed: errno=%d", errno);
+    }
+
+    if (IP_IS_V4(&config->target_addr)) {
+        struct sockaddr_in *to4 = (struct sockaddr_in *)&ep->target_addr;
+        to4->sin_family = AF_INET;
+        inet_addr_from_ip4addr(&to4->sin_addr, ip_2_ip4(&config->target_addr));
+        ep->packet_hdr->type = ICMP_ECHO;
+    }
+#if CONFIG_LWIP_IPV6
+    if (IP_IS_V6(&config->target_addr)) {
+        struct sockaddr_in6 *to6 = (struct sockaddr_in6 *)&ep->target_addr;
+        to6->sin6_family = AF_INET6;
+        inet6_addr_from_ip6addr(&to6->sin6_addr, ip_2_ip6(&config->target_addr));
+        ep->packet_hdr->type = ICMP6_TYPE_EREQ;
+    }
+#endif
+
+    *hdl_out = (esp_ping_handle_t)ep;
+    return ESP_OK;
+
+err:
+    if (ep) {
+        ep->flags &= ~PING_FLAGS_INIT;
+        if (ep->ping_task_hdl) {
+            vTaskDelete(ep->ping_task_hdl);
+        }
+        if (ep->sock >= 0) {
+            close(ep->sock);
+        }
+        if (ep->packet_hdr) {
+            free(ep->packet_hdr);
+        }
+        free(ep);
+    }
+    return ret;
+}
+
+esp_err_t esp_ping_delete_session(esp_ping_handle_t hdl)
+{
+    esp_err_t ret = ESP_OK;
+    esp_ping_t *ep = (esp_ping_t *)hdl;
+    PING_CHECK(ep, "ping handle can't be null", err, ESP_ERR_INVALID_ARG);
+    ep->flags &= ~(PING_FLAGS_START | PING_FLAGS_INIT);
+    if (ep->ping_task_hdl) {
+        xTaskNotifyGive(ep->ping_task_hdl);
+    }
+    return ESP_OK;
+err:
+    return ret;
+}
+
+esp_err_t esp_ping_start(esp_ping_handle_t hdl)
+{
+    esp_err_t ret = ESP_OK;
+    esp_ping_t *ep = (esp_ping_t *)hdl;
+    PING_CHECK(ep, "ping handle can't be null", err, ESP_ERR_INVALID_ARG);
+    ep->flags |= PING_FLAGS_START;
+    xTaskNotifyGive(ep->ping_task_hdl);
+    return ESP_OK;
+err:
+    return ret;
+}
+
+esp_err_t esp_ping_stop(esp_ping_handle_t hdl)
+{
+    esp_err_t ret = ESP_OK;
+    esp_ping_t *ep = (esp_ping_t *)hdl;
+    PING_CHECK(ep, "ping handle can't be null", err, ESP_ERR_INVALID_ARG);
+    ep->flags &= ~PING_FLAGS_START;
+    return ESP_OK;
+err:
+    return ret;
+}
+
+esp_err_t esp_ping_get_profile(esp_ping_handle_t hdl, esp_ping_profile_t profile, void *data, uint32_t size)
+{
+    esp_err_t ret = ESP_OK;
+    esp_ping_t *ep = (esp_ping_t *)hdl;
+    const void *from = NULL;
+    uint32_t copy_size = 0;
+    PING_CHECK(ep, "ping handle can't be null", err, ESP_ERR_INVALID_ARG);
+    PING_CHECK(data, "profile data can't be null", err, ESP_ERR_INVALID_ARG);
+    switch (profile) {
+    case ESP_PING_PROF_SEQNO:
+        from = &ep->packet_hdr->seqno;
+        copy_size = sizeof(ep->packet_hdr->seqno);
+        break;
+    case ESP_PING_PROF_TTL:
+        from = &ep->ttl;
+        copy_size = sizeof(ep->ttl);
+        break;
+    case ESP_PING_PROF_REQUEST:
+        from = &ep->transmitted;
+        copy_size = sizeof(ep->transmitted);
+        break;
+    case ESP_PING_PROF_REPLY:
+        from = &ep->received;
+        copy_size = sizeof(ep->received);
+        break;
+    case ESP_PING_PROF_IPADDR:
+        from = &ep->recv_addr;
+        copy_size = sizeof(ep->recv_addr);
+        break;
+    case ESP_PING_PROF_SIZE:
+        from = &ep->recv_len;
+        copy_size = sizeof(ep->recv_len);
+        break;
+    case ESP_PING_PROF_TIMEGAP:
+        from = &ep->elapsed_time_ms;
+        copy_size = sizeof(ep->elapsed_time_ms);
+        break;
+    case ESP_PING_PROF_DURATION:
+        from = &ep->total_time_ms;
+        copy_size = sizeof(ep->total_time_ms);
+        break;
+    default:
+        PING_CHECK(false, "unknow profile: %d", err, ESP_ERR_INVALID_ARG, profile);
+        break;
+    }
+    PING_CHECK(size >= copy_size, "unmatched data size for profile %d", err, ESP_ERR_INVALID_SIZE, profile);
+    memcpy(data, from, copy_size);
+    return ESP_OK;
+err:
+    return ret;
+}
+#endif
