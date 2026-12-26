@@ -227,3 +227,4 @@ class PingSensorESP32 : public PingSensor {
 
 }  // namespace ping
 }  // namespace esphome
+#endif
